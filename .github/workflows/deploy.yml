@@ -63,6 +63,7 @@ jobs:
           # STATIC_BILINGUAL（变量）：静态文章页双语对照开关 1/0，默认 1（开启）
           # ARTICLE_DIR（变量）：文章独立页路径前缀（文字链接变量），默认 article；
           #                     设为 zixun 则导出 zixun/xxx.html，设为 news/tech 则 news/tech/xxx.html
+          # RELATED_COUNT（变量）：文章页相关阅读篇数，默认 5（0=关闭，最大 20）
           # ---- SEO 优化变量（均可选，不填用包内配置）----
           # SEO_KEYWORDS / SEO_AUTHOR / SEO_EXTRA_HEAD（统计/验证代码）
           # SEO_GOOGLE_VERIFY / SEO_BAIDU_VERIFY / SEO_BING_VERIFY（站长验证码）
@@ -85,6 +86,7 @@ jobs:
           NAV_AUTO_TAG_COUNT: ${{ vars.NAV_AUTO_TAG_COUNT }}
           STATIC_BILINGUAL: ${{ vars.STATIC_BILINGUAL }}
           ARTICLE_DIR: ${{ vars.ARTICLE_DIR }}
+          RELATED_COUNT: ${{ vars.RELATED_COUNT }}
           SEO_KEYWORDS: ${{ vars.SEO_KEYWORDS }}
           SEO_AUTHOR: ${{ vars.SEO_AUTHOR }}
           SEO_EXTRA_HEAD: ${{ vars.SEO_EXTRA_HEAD }}
