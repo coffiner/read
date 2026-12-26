@@ -1,0 +1,133 @@
+name: 一键部署 Longreads 到 GitHub Pages
+
+# 仓库只需要 2 个文件：
+#   1) app-v2.zip（或 app-v3.zip 等带版本号的包；也兼容 app.zip）放仓库根目录
+#   2) .github/workflows/deploy.yml    （本文件，放 workflows 目录）
+# 上传后 Actions 自动选取版本号最大的压缩包，解压、构建静态站并部署到 GitHub Pages。
+# 以后更新只需上传更高版本号的包（如 app-v3.zip），无需修改本文件。
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *'   # 每天 UTC 02:00（北京时间 10:00）自动重建
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 解压程序包（自动选取最高版本号）
+        run: |
+          # 匹配 app-v*.zip 与 app.zip，按版本号自然排序取最新（v10 > v9 > v2 > v1 > app.zip）
+          PKG=$(ls -1 app*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          test -n "$PKG" || { echo "❌ 未找到程序压缩包（app-v*.zip 或 app.zip），请上传到仓库根目录"; exit 1; }
+          echo "✓ 使用程序包: $PKG"
+          unzip -q "$PKG"
+          echo "✓ 解压完成"
+
+      - name: 离线安装依赖（用包内 deps/wheels，无需联网、无需 torch）
+        run: |
+          python -m pip install --no-index --find-links=deps/wheels -r requirements-pages.txt
+          echo "✓ 依赖安装完成"
+
+      - name: 构建静态站点到 site/
+        env:
+          # 均为可选项，在仓库 Settings → Secrets and variables → Actions 配置：
+          # PAGES_DOMAIN（变量）：绑定域名，如 www.example.com；不填则自动推断 https://<用户名>.github.io/<仓库名>
+          # SITE_NAME（变量）：网站名称，全站顶部品牌/标题/SEO 统一使用；不填则用包内配置
+          # NAV_URL（变量）：导航栏 URL 变量，如 https://www.example.com；不填则自动跟随绑定域名
+          # SITE_DESC（变量）：网站描述（页头副标题 + meta/OG description）；不填则用包内配置
+          # STATIC_PAGE_SIZE（变量）：静态首页每页篇数，默认 100（分页加载，避免首页过大卡死）
+          # NAV_ITEMS（变量）：导航栏目，每行「名称=链接」，末尾 |blank 新窗口，如 首页=/、AI=/tag/AI.html
+          # NAV_TAGS（变量）：导航栏自动生成 tag 链接，每行「Tag名」或「显示名=Tag名」
+          # NAV_AUTO_TAG_COUNT（变量）：导航栏自动取文章数最多的前 N 个 tag 生成链接（0=不自动）
+          # STATIC_BILINGUAL（变量）：静态文章页双语对照开关 1/0，默认 1（开启）
+          # ARTICLE_DIR（变量）：文章独立页路径前缀（文字链接变量），默认 article；
+          #                     设为 zixun 则导出 zixun/xxx.html，设为 news/tech 则 news/tech/xxx.html
+          # ---- SEO 优化变量（均可选，不填用包内配置）----
+          # SEO_KEYWORDS / SEO_AUTHOR / SEO_EXTRA_HEAD（统计/验证代码）
+          # SEO_GOOGLE_VERIFY / SEO_BAIDU_VERIFY / SEO_BING_VERIFY（站长验证码）
+          # SEO_SITEMAP / SEO_ROBOTS / SEO_ROBOTS_ALLOW / SEO_GEO / SEO_JSONLD（0 或 1）
+          # ---- 广告变量（填 HTML 代码即启用对应广告位）----
+          # AD_HOME_TOP / AD_HOME_BOTTOM / AD_ARTICLE_TOP / AD_ARTICLE_BOTTOM
+          # ---- 源变量（一行一个源名称或源 ID）----
+          # PAGES_SOURCES（源白名单，行首加 - 表示隐藏）/ PAGES_HIDE_SOURCES（隐藏源）
+          # ---- Tag 设置变量 ----
+          # TAG_EXCLUDE（排除的 tag，一行一个）/ TAG_INNERLINK(0/1) / TAG_INNERLINK_TAGS / TAG_ALIASES
+          # PAGES_JSON_URL（密钥）：远程 JSON 数据源/CDN 数据包地址，配置后定时自动拉新文章；
+          #                        不填则直接用 app.zip 内自带的文章数据
+          PAGES_DOMAIN: ${{ vars.PAGES_DOMAIN }}
+          SITE_NAME: ${{ vars.SITE_NAME }}
+          NAV_URL: ${{ vars.NAV_URL }}
+          SITE_DESC: ${{ vars.SITE_DESC }}
+          STATIC_PAGE_SIZE: ${{ vars.STATIC_PAGE_SIZE }}
+          NAV_ITEMS: ${{ vars.NAV_ITEMS }}
+          NAV_TAGS: ${{ vars.NAV_TAGS }}
+          NAV_AUTO_TAG_COUNT: ${{ vars.NAV_AUTO_TAG_COUNT }}
+          STATIC_BILINGUAL: ${{ vars.STATIC_BILINGUAL }}
+          ARTICLE_DIR: ${{ vars.ARTICLE_DIR }}
+          SEO_KEYWORDS: ${{ vars.SEO_KEYWORDS }}
+          SEO_AUTHOR: ${{ vars.SEO_AUTHOR }}
+          SEO_EXTRA_HEAD: ${{ vars.SEO_EXTRA_HEAD }}
+          SEO_GOOGLE_VERIFY: ${{ vars.SEO_GOOGLE_VERIFY }}
+          SEO_BAIDU_VERIFY: ${{ vars.SEO_BAIDU_VERIFY }}
+          SEO_BING_VERIFY: ${{ vars.SEO_BING_VERIFY }}
+          SEO_SITEMAP: ${{ vars.SEO_SITEMAP }}
+          SEO_ROBOTS: ${{ vars.SEO_ROBOTS }}
+          SEO_ROBOTS_ALLOW: ${{ vars.SEO_ROBOTS_ALLOW }}
+          SEO_GEO: ${{ vars.SEO_GEO }}
+          SEO_JSONLD: ${{ vars.SEO_JSONLD }}
+          AD_HOME_TOP: ${{ vars.AD_HOME_TOP }}
+          AD_HOME_BOTTOM: ${{ vars.AD_HOME_BOTTOM }}
+          AD_ARTICLE_TOP: ${{ vars.AD_ARTICLE_TOP }}
+          AD_ARTICLE_BOTTOM: ${{ vars.AD_ARTICLE_BOTTOM }}
+          PAGES_SOURCES: ${{ vars.PAGES_SOURCES }}
+          PAGES_HIDE_SOURCES: ${{ vars.PAGES_HIDE_SOURCES }}
+          TAG_EXCLUDE: ${{ vars.TAG_EXCLUDE }}
+          TAG_INNERLINK: ${{ vars.TAG_INNERLINK }}
+          TAG_INNERLINK_TAGS: ${{ vars.TAG_INNERLINK_TAGS }}
+          TAG_ALIASES: ${{ vars.TAG_ALIASES }}
+          PAGES_JSON_URL: ${{ secrets.PAGES_JSON_URL }}
+          PAGES_JSON_HEADERS: ${{ secrets.PAGES_JSON_HEADERS }}
+          PAGES_JSON_MAX_MB: ${{ vars.PAGES_JSON_MAX_MB }}
+          PAGES_RESTORE_META: ${{ vars.PAGES_RESTORE_META }}
+        run: |
+          python build_pages.py
+
+      - name: 配置 GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传静态站点产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 部署到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
