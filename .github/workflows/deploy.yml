@@ -49,6 +49,15 @@ jobs:
           python -m pip install --no-index --find-links=deps/wheels -r requirements-pages.txt
           echo "✓ 依赖安装完成"
 
+      - name: 恢复已采集源文章缓存（累积历史文章）
+        if: vars.PAGES_FEEDS != ''
+        uses: actions/cache@v4
+        with:
+          path: data/feed_articles.json
+          key: pages-feeds-${{ runner.os }}-${{ hashFiles('app*.zip') }}
+          restore-keys: |
+            pages-feeds-${{ runner.os }}-
+
       - name: 构建静态站点到 site/
         env:
           # 均为可选项，在仓库 Settings → Secrets and variables → Actions 配置：
@@ -72,6 +81,12 @@ jobs:
           # AD_HOME_TOP / AD_HOME_BOTTOM / AD_ARTICLE_TOP / AD_ARTICLE_BOTTOM
           # ---- 源变量（一行一个源名称或源 ID）----
           # PAGES_SOURCES（源白名单，行首加 - 表示隐藏）/ PAGES_HIDE_SOURCES（隐藏源）
+          # ---- 自定义采集源变量（一行一个 RSS/Atom 源地址，构建时自动采集生成静态文章）----
+          # PAGES_FEEDS：每行一个订阅地址，或「源名称=订阅地址」；也支持填网页地址自动发现订阅。
+          #              例：https://www.ign.com/rss/articles/feed
+          #                  机核=https://www.gcores.com/rss
+          # PAGES_FEEDS_TIMEOUT：单源抓取超时秒数（默认 45）
+          # PAGES_FEEDS_RESET：设为 1 清空缓存的采集文章后重新采集（默认 0，累积）
           # ---- Tag 设置变量 ----
           # TAG_EXCLUDE（排除的 tag，一行一个）/ TAG_INNERLINK(0/1) / TAG_INNERLINK_TAGS / TAG_ALIASES
           # PAGES_JSON_URL（密钥）：远程 JSON 数据源/CDN 数据包地址，配置后定时自动拉新文章；
@@ -104,6 +119,9 @@ jobs:
           AD_ARTICLE_BOTTOM: ${{ vars.AD_ARTICLE_BOTTOM }}
           PAGES_SOURCES: ${{ vars.PAGES_SOURCES }}
           PAGES_HIDE_SOURCES: ${{ vars.PAGES_HIDE_SOURCES }}
+          PAGES_FEEDS: ${{ vars.PAGES_FEEDS }}
+          PAGES_FEEDS_TIMEOUT: ${{ vars.PAGES_FEEDS_TIMEOUT }}
+          PAGES_FEEDS_RESET: ${{ vars.PAGES_FEEDS_RESET }}
           TAG_EXCLUDE: ${{ vars.TAG_EXCLUDE }}
           TAG_INNERLINK: ${{ vars.TAG_INNERLINK }}
           TAG_INNERLINK_TAGS: ${{ vars.TAG_INNERLINK_TAGS }}
