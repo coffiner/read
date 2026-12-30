@@ -94,9 +94,11 @@ jobs:
           # TAG_EXCLUDE（排除的 tag，一行一个）/ TAG_INNERLINK(0/1) / TAG_INNERLINK_TAGS / TAG_ALIASES
           # ---- 上传静态 JSON 数据包（可选，仅 GitHub 版本支持）----
           # PAGES_PACKAGE_DIR：数据包目录，默认 upload；放 cdn_data_package.zip 或解压后的 articles.json/manifest.json
-          # PAGES_PACKAGE_URL：也可填 ZIP 数据包下载地址（与 upload/ 可同时用）
+          # PAGES_PACKAGE_URLS / PAGES_PACKAGE_URL：ZIP 数据包下载地址，可填多个备用；
+          #                               Range 分块+自动重试+ZIP 校验，解决大包 Broken pipe
           # PAGES_PACKAGE_REPLACE：设为 1 先清空程序包自带文章，仅用上传数据包生成（默认 0 合并）
           PAGES_PACKAGE_DIR: ${{ vars.PAGES_PACKAGE_DIR }}
+          PAGES_PACKAGE_URLS: ${{ secrets.PAGES_PACKAGE_URLS || vars.PAGES_PACKAGE_URLS }}
           PAGES_PACKAGE_URL: ${{ secrets.PAGES_PACKAGE_URL || vars.PAGES_PACKAGE_URL }}
           PAGES_PACKAGE_REPLACE: ${{ vars.PAGES_PACKAGE_REPLACE }}
           # ---- 多 CDN JSON 数据源变量（均可选，可同时使用；不填则用 app.zip 内自带文章数据）----
@@ -106,6 +108,7 @@ jobs:
           #                              单个地址失败自动跳过，按文章 ID 去重/覆盖。
           # PAGES_JSON_URL（密钥）：兼容旧的单地址变量，与 PAGES_JSON_URLS 可同时配置。
           # PAGES_JSON_HEADERS：全局自定义请求头（JSON 字符串）。
+          # PAGES_SKIP_REMOTE：设为 1 跳过远程 JSON 拉取（上传数据包已是唯一数据源时用，提速并避免重复下载）
           PAGES_DOMAIN: ${{ vars.PAGES_DOMAIN }}
           SITE_NAME: ${{ vars.SITE_NAME }}
           NAV_URL: ${{ vars.NAV_URL }}
@@ -146,6 +149,7 @@ jobs:
           PAGES_JSON_HEADERS: ${{ secrets.PAGES_JSON_HEADERS || vars.PAGES_JSON_HEADERS }}
           PAGES_JSON_MAX_MB: ${{ vars.PAGES_JSON_MAX_MB }}
           PAGES_RESTORE_META: ${{ vars.PAGES_RESTORE_META }}
+          PAGES_SKIP_REMOTE: ${{ vars.PAGES_SKIP_REMOTE }}
         run: |
           python build_pages.py
 
