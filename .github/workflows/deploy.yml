@@ -80,6 +80,10 @@ jobs:
           # SEO_KEYWORDS / SEO_AUTHOR / SEO_EXTRA_HEAD（统计/验证代码）
           # SEO_GOOGLE_VERIFY / SEO_BAIDU_VERIFY / SEO_BING_VERIFY（站长验证码）
           # SEO_SITEMAP / SEO_ROBOTS / SEO_ROBOTS_ALLOW / SEO_GEO / SEO_JSONLD（0 或 1）
+          # ROBOTS_TXT：自定义 robots.txt 全文（支持 {sitemap} / {origin} 占位符；留空自动生成）
+          # ROBOTS_HOME：首页 <meta name="robots"> 标注内容（留空按 robots.txt 自动推导）
+          # AI_SEO：AI 搜索友好标注总开关，默认 1（首页 robots/WebSite+ItemList JSON-LD/llms.txt 入口，robots.txt 放行 AI 爬虫）；设 0 关闭
+          # AI_ROBOTS_ALLOW：是否在 robots.txt 中显式放行主流 AI 爬虫，默认 1
           # ---- 广告变量（填 HTML 代码即启用对应广告位）----
           # AD_HOME_TOP / AD_HOME_BOTTOM / AD_ARTICLE_TOP / AD_ARTICLE_BOTTOM
           # ---- 源变量（一行一个源名称或源 ID）----
@@ -150,6 +154,10 @@ jobs:
           PAGES_JSON_MAX_MB: ${{ vars.PAGES_JSON_MAX_MB }}
           PAGES_RESTORE_META: ${{ vars.PAGES_RESTORE_META }}
           PAGES_SKIP_REMOTE: ${{ vars.PAGES_SKIP_REMOTE }}
+          ROBOTS_TXT: ${{ vars.ROBOTS_TXT }}
+          ROBOTS_HOME: ${{ vars.ROBOTS_HOME }}
+          AI_SEO: ${{ vars.AI_SEO }}
+          AI_ROBOTS_ALLOW: ${{ vars.AI_ROBOTS_ALLOW }}
         run: |
           python build_pages.py
 
