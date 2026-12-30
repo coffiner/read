@@ -89,8 +89,13 @@ jobs:
           # PAGES_FEEDS_RESET：设为 1 清空缓存的采集文章后重新采集（默认 0，累积）
           # ---- Tag 设置变量 ----
           # TAG_EXCLUDE（排除的 tag，一行一个）/ TAG_INNERLINK(0/1) / TAG_INNERLINK_TAGS / TAG_ALIASES
-          # PAGES_JSON_URL（密钥）：远程 JSON 数据源/CDN 数据包地址，配置后定时自动拉新文章；
-          #                        不填则直接用 app.zip 内自带的文章数据
+          # ---- 多 CDN JSON 数据源变量（均可选，可同时使用；不填则用 app.zip 内自带文章数据）----
+          # PAGES_JSON_URLS（变量/密钥）：多个 CDN JSON 文件地址，每行一个（也支持逗号分隔）；
+          #                              每个地址可为 articles.json 或分片 manifest.json，
+          #                              行尾可加 |{"Referer":"..."} 单独指定该地址请求头；
+          #                              单个地址失败自动跳过，按文章 ID 去重/覆盖。
+          # PAGES_JSON_URL（密钥）：兼容旧的单地址变量，与 PAGES_JSON_URLS 可同时配置。
+          # PAGES_JSON_HEADERS：全局自定义请求头（JSON 字符串）。
           PAGES_DOMAIN: ${{ vars.PAGES_DOMAIN }}
           SITE_NAME: ${{ vars.SITE_NAME }}
           NAV_URL: ${{ vars.NAV_URL }}
@@ -126,8 +131,9 @@ jobs:
           TAG_INNERLINK: ${{ vars.TAG_INNERLINK }}
           TAG_INNERLINK_TAGS: ${{ vars.TAG_INNERLINK_TAGS }}
           TAG_ALIASES: ${{ vars.TAG_ALIASES }}
-          PAGES_JSON_URL: ${{ secrets.PAGES_JSON_URL }}
-          PAGES_JSON_HEADERS: ${{ secrets.PAGES_JSON_HEADERS }}
+          PAGES_JSON_URLS: ${{ secrets.PAGES_JSON_URLS || vars.PAGES_JSON_URLS }}
+          PAGES_JSON_URL: ${{ secrets.PAGES_JSON_URL || vars.PAGES_JSON_URL }}
+          PAGES_JSON_HEADERS: ${{ secrets.PAGES_JSON_HEADERS || vars.PAGES_JSON_HEADERS }}
           PAGES_JSON_MAX_MB: ${{ vars.PAGES_JSON_MAX_MB }}
           PAGES_RESTORE_META: ${{ vars.PAGES_RESTORE_META }}
         run: |
