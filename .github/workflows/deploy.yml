@@ -5,6 +5,9 @@ name: 一键部署 Longreads 到 GitHub Pages
 #   2) .github/workflows/deploy.yml    （本文件，放 workflows 目录）
 # 上传后 Actions 自动选取版本号最大的压缩包，解压、构建静态站并部署到 GitHub Pages。
 # 以后更新只需上传更高版本号的包（如 app-v3.zip），无需修改本文件。
+# 上传数据包：把阅读器「数据包导出」生成的 ZIP（如 cdn_data_package.zip）或解压后的 JSON
+#   放到仓库 upload/ 目录，Actions 自动解压并直接导入生成静态文章（不经过入库）。
+#   也可设置 PAGES_PACKAGE_URL 指向 ZIP 下载地址；PAGES_PACKAGE_REPLACE=1 仅用数据包文章。
 on:
   push:
     branches: [main, master]
@@ -89,6 +92,13 @@ jobs:
           # PAGES_FEEDS_RESET：设为 1 清空缓存的采集文章后重新采集（默认 0，累积）
           # ---- Tag 设置变量 ----
           # TAG_EXCLUDE（排除的 tag，一行一个）/ TAG_INNERLINK(0/1) / TAG_INNERLINK_TAGS / TAG_ALIASES
+          # ---- 上传静态 JSON 数据包（可选，仅 GitHub 版本支持）----
+          # PAGES_PACKAGE_DIR：数据包目录，默认 upload；放 cdn_data_package.zip 或解压后的 articles.json/manifest.json
+          # PAGES_PACKAGE_URL：也可填 ZIP 数据包下载地址（与 upload/ 可同时用）
+          # PAGES_PACKAGE_REPLACE：设为 1 先清空程序包自带文章，仅用上传数据包生成（默认 0 合并）
+          PAGES_PACKAGE_DIR: ${{ vars.PAGES_PACKAGE_DIR }}
+          PAGES_PACKAGE_URL: ${{ secrets.PAGES_PACKAGE_URL || vars.PAGES_PACKAGE_URL }}
+          PAGES_PACKAGE_REPLACE: ${{ vars.PAGES_PACKAGE_REPLACE }}
           # ---- 多 CDN JSON 数据源变量（均可选，可同时使用；不填则用 app.zip 内自带文章数据）----
           # PAGES_JSON_URLS（变量/密钥）：多个 CDN JSON 文件地址，每行一个（也支持逗号分隔）；
           #                              每个地址可为 articles.json 或分片 manifest.json，
