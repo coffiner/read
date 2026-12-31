@@ -1,31 +1,42 @@
-name: 一键部署 Longreads 到 GitHub Pages
+name: 一键部署 Longreads 到 GitHub Pages（引导器 · 只解密解压 + 通用上下文透传）
 
-# 仓库只需要 2 个文件：
-#   1) app-v2.zip（或 app-v3.zip 等带版本号的包；也兼容 app.zip）放仓库根目录
-#   2) .github/workflows/deploy.yml    （本文件，放 workflows 目录）
-# 上传后 Actions 自动选取版本号最大的压缩包，解压、构建静态站并部署到 GitHub Pages。
-# 以后更新只需上传更高版本号的包（如 app-v3.zip），无需修改本文件。
-# 上传数据包：把阅读器「数据包导出」生成的 ZIP（如 cdn_data_package.zip）或解压后的 JSON
-#   放到仓库 upload/ 目录，Actions 自动解压并直接导入生成静态文章（不经过入库）。
-#   也可设置 PAGES_PACKAGE_URL 指向 ZIP 下载地址；PAGES_PACKAGE_REPLACE=1 仅用数据包文章。
+# 仓库只需 2 个文件：
+#   1) 加密的 app-v*.zip（内含程序、依赖、文章数据、.github/workflows/build.yml 与全部 env 映射）
+#   2) .github/workflows/deploy.yml（本文件，引导器；一次放置后永远不用再改）
+# 无需 PAT、无需 workflows 权限、不向仓库提交任何工作流文件、不含任何站点变量清单：
+#   unpack 阶段只解密解压并上传产物，再以 workflow_dispatch 触发本文件的 build 阶段；
+#   build 阶段仅透传 toJSON(vars)/toJSON(secrets) 两个通用上下文，
+#   按加密包内 build.yml 的步骤与 env 展开执行，明文不落仓库。
+# 密码仅经环境变量进入内存，不进命令行、脚本、日志与异常堆栈。
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: '内部阶段：留空=解压引导，build=按包内 build.yml 构建'
+        required: false
+        default: ''
+      run_id:
+        description: '解压阶段的 Run ID（内部使用）'
+        required: false
+        default: ''
   schedule:
     - cron: '0 2 * * *'   # 每天 UTC 02:00（北京时间 10:00）自动重建
 
 permissions:
   contents: read
+  actions: write
   pages: write
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-unpack
   cancel-in-progress: false
 
 jobs:
-  build:
+  unpack:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'build' }}
     runs-on: ubuntu-latest
     steps:
       - name: 拉取仓库
@@ -38,22 +49,278 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 解压程序包（自动选取最高版本号）
+      - name: 解密解压程序包（密码仅经环境变量进入内存）
+        env:
+          APP_ZIP_PASSWORD: ${{ secrets.APP_ZIP_PASSWORD }}
+          PAGES_ZIP_PASSWORD: ${{ secrets.PAGES_ZIP_PASSWORD }}
         run: |
-          # 匹配 app-v*.zip 与 app.zip，按版本号自然排序取最新（v10 > v9 > v2 > v1 > app.zip）
-          PKG=$(ls -1 app*.zip 2>/dev/null | sort -V | tail -n 1 || true)
-          test -n "$PKG" || { echo "❌ 未找到程序压缩包（app-v*.zip 或 app.zip），请上传到仓库根目录"; exit 1; }
-          echo "✓ 使用程序包: $PKG"
-          unzip -q "$PKG"
-          echo "✓ 解压完成"
+          # 密码不进命令行、不写文件、不打印、不进异常堆栈
+          python - <<'PY'
+          import os, sys, re, shutil, subprocess, zipfile
 
-      - name: 离线安装依赖（用包内 deps/wheels，无需联网、无需 torch）
+          dest = os.getcwd()
+          out = os.path.join(dest, "_unpacked")
+          wf_src = os.path.join(out, ".github", "workflows", "build.yml")
+          raw_pwd = (os.environ.get("APP_ZIP_PASSWORD")
+                     or os.environ.get("PAGES_ZIP_PASSWORD") or "")
+          limit = 5 * 1024 * 1024 * 1024
+          DEVNULL = subprocess.DEVNULL
+
+
+          def pick_pkg():
+              cands = [f for f in os.listdir(dest)
+                       if f.lower().startswith("app") and f.lower().endswith(".zip")
+                       and os.path.isfile(os.path.join(dest, f))]
+
+              def key(s):
+                  m = re.search(r"v(\d+)", s, re.I)
+                  return ((1, int(m.group(1)), s) if m else (0, 0, s))
+
+              return max(cands, key=key) if cands else None
+
+
+          def pwd_variants():
+              """同一密码按常见编码生成候选，兼容 WinRAR/7z 中文密码与粘贴带空白的情况。"""
+              res, seen = [], set()
+              for s in (raw_pwd, raw_pwd.strip(), raw_pwd.rstrip("\r\n")):
+                  if not s or s in seen:
+                      continue
+                  seen.add(s)
+                  for enc in ("utf-8", "gbk", "cp1252"):
+                      try:
+                          b = s.encode(enc)
+                      except UnicodeEncodeError:
+                          continue
+                      if b not in res:
+                          res.append(b)
+              return res
+
+
+          def ensure_7z():
+              exe = shutil.which("7z") or shutil.which("7za")
+              if exe:
+                  return exe
+              subprocess.run(["sudo", "apt-get", "update", "-qq"],
+                             stdout=DEVNULL, stderr=DEVNULL)
+              subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "p7zip-full"],
+                             stdout=DEVNULL, stderr=DEVNULL)
+              return shutil.which("7z") or shutil.which("7za")
+
+
+          def move_tree(src, target_root):
+              """把 src 目录内容安全搬到 target_root：拒绝路径穿越/符号链接/超限。"""
+              total = 0
+              root_abs = os.path.abspath(target_root)
+              for dp, dns, fns in os.walk(src):
+                  for d in list(dns):
+                      if os.path.islink(os.path.join(dp, d)):
+                          dns.remove(d)
+                  for fn in fns:
+                      full = os.path.join(dp, fn)
+                      if os.path.islink(full):
+                          continue
+                      rel = os.path.relpath(full, src)
+                      target = os.path.abspath(os.path.join(target_root, rel))
+                      if not target.startswith(root_abs + os.sep):
+                          continue
+                      total += os.path.getsize(full)
+                      if total > limit:
+                          raise ValueError("程序包解压后超过 5GB 上限")
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      shutil.move(full, target)
+
+
+          def try_7z(pkg, target_root):
+              exe = ensure_7z()
+              if not exe:
+                  return False
+              tmp = os.path.join(dest, "_pkg_7z_tmp")
+              for s in (raw_pwd, raw_pwd.strip(), raw_pwd.rstrip("\r\n")):
+                  if not s:
+                      continue
+                  shutil.rmtree(tmp, ignore_errors=True)
+                  os.makedirs(tmp, exist_ok=True)
+                  try:
+                      p = subprocess.run([exe, "x", "-y", "-bd", "-p" + s, "-o" + tmp, pkg],
+                                         stdout=DEVNULL, stderr=DEVNULL)
+                      if p.returncode == 0 and os.listdir(tmp):
+                          move_tree(tmp, target_root)
+                          return True
+                  except Exception:
+                      pass
+                  finally:
+                      shutil.rmtree(tmp, ignore_errors=True)
+              return False
+
+
+          def safe_copy(z, info, target_root):
+              name = info.filename.replace("\\", "/")
+              if name.startswith("/") or ".." in name.split("/"):
+                  return
+              if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                  return
+              target = os.path.abspath(os.path.join(target_root, name))
+              if not target.startswith(os.path.abspath(target_root) + os.sep):
+                  return
+              if info.is_dir():
+                  os.makedirs(target, exist_ok=True)
+                  return
+              os.makedirs(os.path.dirname(target), exist_ok=True)
+              with z.open(info) as src, open(target, "wb") as dst:
+                  shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
+          def try_zipfile(pkg, target_root):
+              """返回 (是否成功, 是否加密, 加密类型, 是否缺少密码)。"""
+              try:
+                  z = zipfile.ZipFile(pkg)
+              except Exception:
+                  return False, True, "未知（可能加密文件名或压缩包损坏）", not raw_pwd
+
+              with z:
+                  infos = z.infolist()
+                  encrypted = any(i.flag_bits & 0x1 for i in infos)
+                  aes = any((i.flag_bits & 0x40) or i.compress_type == 99 for i in infos)
+                  enc_type = "AES-256" if aes else ("ZipCrypto" if encrypted else "未加密")
+                  if not encrypted:
+                      total = 0
+                      for info in infos:
+                          total += info.file_size
+                          if total > limit:
+                              raise ValueError("程序包解压后超过 5GB 上限")
+                          name = info.filename.replace("\\", "/")
+                          if os.path.abspath(os.path.join(target_root, name)) == os.path.abspath(pkg):
+                              continue
+                          safe_copy(z, info, target_root)
+                      return True, False, enc_type, False
+                  if aes:
+                      return False, True, enc_type, not raw_pwd
+                  if not pwd_variants():
+                      return False, True, enc_type, True
+                  for b in pwd_variants():
+                      try:
+                          z.setpassword(b)
+                          total = 0
+                          for info in infos:
+                              total += info.file_size
+                              if total > limit:
+                                  raise ValueError("程序包解压后超过 5GB 上限")
+                              name = info.filename.replace("\\", "/")
+                              if os.path.abspath(os.path.join(target_root, name)) == os.path.abspath(pkg):
+                                  continue
+                              safe_copy(z, info, target_root)
+                          return True, True, enc_type, False
+                      except Exception:
+                          shutil.rmtree(target_root, ignore_errors=True)
+                          os.makedirs(target_root, exist_ok=True)
+                  return False, True, enc_type, False
+
+
+          def unpack_once(pkg, target_root):
+              ok, encrypted, enc_type, no_pwd = try_zipfile(pkg, target_root)
+              if ok:
+                  return True, enc_type
+              shutil.rmtree(target_root, ignore_errors=True)
+              os.makedirs(target_root, exist_ok=True)
+              if no_pwd:
+                  print("❌ 程序包已加密（%s）但未设置密码：请在 Settings → Secrets and variables "
+                        "→ Actions 设置 APP_ZIP_PASSWORD；密码不会显示在日志中" % enc_type, flush=True)
+                  sys.exit(1)
+              if try_7z(pkg, target_root):
+                  return True, enc_type
+              print("❌ 程序包解压失败（加密类型：%s）：ZIP 密码错误、未设置或压缩包损坏；请在 "
+                    "Settings → Secrets and variables → Actions 检查 APP_ZIP_PASSWORD；"
+                    "密码与错误详情均不会显示在日志中" % enc_type, flush=True)
+              sys.exit(1)
+
+
+          try:
+              pkg = pick_pkg()
+              if not pkg:
+                  print("❌ 未找到程序压缩包（app-v*.zip 或 app.zip），请上传到仓库根目录")
+                  sys.exit(1)
+              print("✓ 使用程序包: %s" % pkg, flush=True)
+              shutil.rmtree(out, ignore_errors=True)
+              os.makedirs(out, exist_ok=True)
+              enc_type = unpack_once(os.path.abspath(pkg), out)[1]
+              print("✓ 解压完成" + ("（已用密钥解压，日志不显示密码）" if enc_type != "未加密" else ""), flush=True)
+
+              # 兼容套娃加密：若外层包里只是一个 zip，则再解一层
+              if not os.path.isfile(wf_src):
+                  inner = []
+                  for dp, _, fns in os.walk(out):
+                      for fn in fns:
+                          if fn.lower().endswith(".zip"):
+                              inner.append(os.path.join(dp, fn))
+                  if len(inner) == 1 and not any(f.endswith(".py") for f in os.listdir(out)):
+                      tmp_inner = os.path.join(dest, "_inner_pkg.zip")
+                      shutil.copyfile(inner[0], tmp_inner)
+                      shutil.rmtree(out, ignore_errors=True)
+                      os.makedirs(out, exist_ok=True)
+                      enc_type = unpack_once(tmp_inner, out)[1]
+                      os.remove(tmp_inner)
+                      print("✓ 已自动解开内层程序包", flush=True)
+
+              if not os.path.isfile(wf_src):
+                  print("❌ 程序包内缺少 .github/workflows/build.yml，无法执行后续构建")
+                  sys.exit(1)
+              # upload-artifact v4.4+ 默认排除隐藏目录，额外放一份到非隐藏路径作为兜底
+              shutil.copyfile(wf_src, os.path.join(out, "pages_build.yml"))
+              print("✓ 包内 build.yml 随解压产物上传，由 build 阶段加载执行", flush=True)
+          except SystemExit:
+              raise
+          except Exception:
+              # 绝不输出原始异常：错误密码可能让 BadZipFile / zlib 消息带出密码片段
+              print("❌ 程序包解压失败：ZIP 密码错误、未设置或压缩包损坏（请在 Settings → Secrets "
+                    "and variables → Actions 设置 APP_ZIP_PASSWORD；密码不会显示在日志中）", flush=True)
+              sys.exit(1)
+          PY
+
+      - name: 上传解压产物（供 build 阶段使用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-unpacked
+          path: _unpacked
+          include-hidden-files: true   # v4.4+ 默认排除隐藏目录，否则 .github/workflows/build.yml 会丢失
+          retention-days: 1
+
+      - name: 触发 build 阶段（按加密包内 build.yml 执行）
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install --no-index --find-links=deps/wheels -r requirements-pages.txt
-          echo "✓ 依赖安装完成"
+          gh workflow run deploy.yml --ref "${{ github.ref_name }}" \
+            -f mode=build -f run_id="${{ github.run_id }}"
+          echo "✓ 已触发 build 阶段（run_id=${{ github.run_id }}）"
+
+  build:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'build' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: 拉取仓库（仅引导器，不含明文构建流程与站点变量清单）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 下载解密后的程序包产物
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-unpacked
+          path: _unpacked
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
 
       - name: 恢复已采集源文章缓存（累积历史文章）
-        if: vars.PAGES_FEEDS != ''
         uses: actions/cache@v4
         with:
           path: data/feed_articles.json
@@ -61,105 +328,135 @@ jobs:
           restore-keys: |
             pages-feeds-${{ runner.os }}-
 
-      - name: 构建静态站点到 site/
+      - name: 还原程序包并按包内 build.yml 执行构建
         env:
-          # 均为可选项，在仓库 Settings → Secrets and variables → Actions 配置：
-          # PAGES_DOMAIN（变量）：绑定域名，如 www.example.com；不填则自动推断 https://<用户名>.github.io/<仓库名>
-          # SITE_NAME（变量）：网站名称，全站顶部品牌/标题/SEO 统一使用；不填则用包内配置
-          # NAV_URL（变量）：导航栏 URL 变量，如 https://www.example.com；不填则自动跟随绑定域名
-          # SITE_DESC（变量）：网站描述（页头副标题 + meta/OG description）；不填则用包内配置
-          # STATIC_PAGE_SIZE（变量）：静态首页每页篇数，默认 100（分页加载，避免首页过大卡死）
-          # NAV_ITEMS（变量）：导航栏目，每行「名称=链接」，末尾 |blank 新窗口，如 首页=/、AI=/tag/AI.html
-          # NAV_TAGS（变量）：导航栏自动生成 tag 链接，每行「Tag名」或「显示名=Tag名」
-          # NAV_AUTO_TAG_COUNT（变量）：导航栏自动取文章数最多的前 N 个 tag 生成链接（0=不自动）
-          # STATIC_BILINGUAL（变量）：静态文章页双语对照开关 1/0，默认 1（开启）
-          # ARTICLE_DIR（变量）：文章独立页路径前缀（文字链接变量），默认 article；
-          #                     设为 zixun 则导出 zixun/xxx.html，设为 news/tech 则 news/tech/xxx.html
-          # RELATED_COUNT（变量）：文章页相关阅读篇数，默认 5（0=关闭，最大 20）
-          # ---- SEO 优化变量（均可选，不填用包内配置）----
-          # SEO_KEYWORDS / SEO_AUTHOR / SEO_EXTRA_HEAD（统计/验证代码）
-          # SEO_GOOGLE_VERIFY / SEO_BAIDU_VERIFY / SEO_BING_VERIFY（站长验证码）
-          # SEO_SITEMAP / SEO_ROBOTS / SEO_ROBOTS_ALLOW / SEO_GEO / SEO_JSONLD（0 或 1）
-          # ROBOTS_TXT：自定义 robots.txt 全文（支持 {sitemap} / {origin} 占位符；留空自动生成）
-          # ROBOTS_HOME：首页 <meta name="robots"> 标注内容（留空按 robots.txt 自动推导）
-          # AI_SEO：AI 搜索友好标注总开关，默认 1（首页 robots/WebSite+ItemList JSON-LD/llms.txt 入口，robots.txt 放行 AI 爬虫）；设 0 关闭
-          # AI_ROBOTS_ALLOW：是否在 robots.txt 中显式放行主流 AI 爬虫，默认 1
-          # ---- 广告变量（填 HTML 代码即启用对应广告位）----
-          # AD_HOME_TOP / AD_HOME_BOTTOM / AD_ARTICLE_TOP / AD_ARTICLE_BOTTOM
-          # ---- 源变量（一行一个源名称或源 ID）----
-          # PAGES_SOURCES（源白名单，行首加 - 表示隐藏）/ PAGES_HIDE_SOURCES（隐藏源）
-          # ---- 自定义采集源变量（一行一个 RSS/Atom 源地址，构建时自动采集生成静态文章）----
-          # PAGES_FEEDS：每行一个订阅地址，或「源名称=订阅地址」；也支持填网页地址自动发现订阅。
-          #              例：https://www.ign.com/rss/articles/feed
-          #                  机核=https://www.gcores.com/rss
-          # PAGES_FEEDS_TIMEOUT：单源抓取超时秒数（默认 45）
-          # PAGES_FEEDS_RESET：设为 1 清空缓存的采集文章后重新采集（默认 0，累积）
-          # ---- Tag 设置变量 ----
-          # TAG_EXCLUDE（排除的 tag，一行一个）/ TAG_INNERLINK(0/1) / TAG_INNERLINK_TAGS / TAG_ALIASES
-          # ---- 上传静态 JSON 数据包（可选，仅 GitHub 版本支持）----
-          # PAGES_PACKAGE_DIR：数据包目录，默认 upload；放 cdn_data_package.zip 或解压后的 articles.json/manifest.json
-          # PAGES_PACKAGE_URLS / PAGES_PACKAGE_URL：ZIP 数据包下载地址，可填多个备用；
-          #                               Range 分块+自动重试+ZIP 校验，解决大包 Broken pipe
-          # PAGES_PACKAGE_REPLACE：设为 1 先清空程序包自带文章，仅用上传数据包生成（默认 0 合并）
-          PAGES_PACKAGE_DIR: ${{ vars.PAGES_PACKAGE_DIR }}
-          PAGES_PACKAGE_URLS: ${{ secrets.PAGES_PACKAGE_URLS || vars.PAGES_PACKAGE_URLS }}
-          PAGES_PACKAGE_URL: ${{ secrets.PAGES_PACKAGE_URL || vars.PAGES_PACKAGE_URL }}
-          PAGES_PACKAGE_REPLACE: ${{ vars.PAGES_PACKAGE_REPLACE }}
-          # ---- 多 CDN JSON 数据源变量（均可选，可同时使用；不填则用 app.zip 内自带文章数据）----
-          # PAGES_JSON_URLS（变量/密钥）：多个 CDN JSON 文件地址，每行一个（也支持逗号分隔）；
-          #                              每个地址可为 articles.json 或分片 manifest.json，
-          #                              行尾可加 |{"Referer":"..."} 单独指定该地址请求头；
-          #                              单个地址失败自动跳过，按文章 ID 去重/覆盖。
-          # PAGES_JSON_URL（密钥）：兼容旧的单地址变量，与 PAGES_JSON_URLS 可同时配置。
-          # PAGES_JSON_HEADERS：全局自定义请求头（JSON 字符串）。
-          # PAGES_SKIP_REMOTE：设为 1 跳过远程 JSON 拉取（上传数据包已是唯一数据源时用，提速并避免重复下载）
-          PAGES_DOMAIN: ${{ vars.PAGES_DOMAIN }}
-          SITE_NAME: ${{ vars.SITE_NAME }}
-          NAV_URL: ${{ vars.NAV_URL }}
-          SITE_DESC: ${{ vars.SITE_DESC }}
-          STATIC_PAGE_SIZE: ${{ vars.STATIC_PAGE_SIZE }}
-          NAV_ITEMS: ${{ vars.NAV_ITEMS }}
-          NAV_TAGS: ${{ vars.NAV_TAGS }}
-          NAV_AUTO_TAG_COUNT: ${{ vars.NAV_AUTO_TAG_COUNT }}
-          STATIC_BILINGUAL: ${{ vars.STATIC_BILINGUAL }}
-          ARTICLE_DIR: ${{ vars.ARTICLE_DIR }}
-          RELATED_COUNT: ${{ vars.RELATED_COUNT }}
-          SEO_KEYWORDS: ${{ vars.SEO_KEYWORDS }}
-          SEO_AUTHOR: ${{ vars.SEO_AUTHOR }}
-          SEO_EXTRA_HEAD: ${{ vars.SEO_EXTRA_HEAD }}
-          SEO_GOOGLE_VERIFY: ${{ vars.SEO_GOOGLE_VERIFY }}
-          SEO_BAIDU_VERIFY: ${{ vars.SEO_BAIDU_VERIFY }}
-          SEO_BING_VERIFY: ${{ vars.SEO_BING_VERIFY }}
-          SEO_SITEMAP: ${{ vars.SEO_SITEMAP }}
-          SEO_ROBOTS: ${{ vars.SEO_ROBOTS }}
-          SEO_ROBOTS_ALLOW: ${{ vars.SEO_ROBOTS_ALLOW }}
-          SEO_GEO: ${{ vars.SEO_GEO }}
-          SEO_JSONLD: ${{ vars.SEO_JSONLD }}
-          AD_HOME_TOP: ${{ vars.AD_HOME_TOP }}
-          AD_HOME_BOTTOM: ${{ vars.AD_HOME_BOTTOM }}
-          AD_ARTICLE_TOP: ${{ vars.AD_ARTICLE_TOP }}
-          AD_ARTICLE_BOTTOM: ${{ vars.AD_ARTICLE_BOTTOM }}
-          PAGES_SOURCES: ${{ vars.PAGES_SOURCES }}
-          PAGES_HIDE_SOURCES: ${{ vars.PAGES_HIDE_SOURCES }}
-          PAGES_FEEDS: ${{ vars.PAGES_FEEDS }}
-          PAGES_FEEDS_TIMEOUT: ${{ vars.PAGES_FEEDS_TIMEOUT }}
-          PAGES_FEEDS_RESET: ${{ vars.PAGES_FEEDS_RESET }}
-          TAG_EXCLUDE: ${{ vars.TAG_EXCLUDE }}
-          TAG_INNERLINK: ${{ vars.TAG_INNERLINK }}
-          TAG_INNERLINK_TAGS: ${{ vars.TAG_INNERLINK_TAGS }}
-          TAG_ALIASES: ${{ vars.TAG_ALIASES }}
-          PAGES_JSON_URLS: ${{ secrets.PAGES_JSON_URLS || vars.PAGES_JSON_URLS }}
-          PAGES_JSON_URL: ${{ secrets.PAGES_JSON_URL || vars.PAGES_JSON_URL }}
-          PAGES_JSON_HEADERS: ${{ secrets.PAGES_JSON_HEADERS || vars.PAGES_JSON_HEADERS }}
-          PAGES_JSON_MAX_MB: ${{ vars.PAGES_JSON_MAX_MB }}
-          PAGES_RESTORE_META: ${{ vars.PAGES_RESTORE_META }}
-          PAGES_SKIP_REMOTE: ${{ vars.PAGES_SKIP_REMOTE }}
-          ROBOTS_TXT: ${{ vars.ROBOTS_TXT }}
-          ROBOTS_HOME: ${{ vars.ROBOTS_HOME }}
-          AI_SEO: ${{ vars.AI_SEO }}
-          AI_ROBOTS_ALLOW: ${{ vars.AI_ROBOTS_ALLOW }}
+          PAGES_VARS_JSON: ${{ toJSON(vars) }}
+          PAGES_SECRETS_JSON: ${{ toJSON(secrets) }}
         run: |
-          python build_pages.py
+          python - <<'PY'
+          import json, os, re, shutil, subprocess, sys
+
+          dest = os.getcwd()
+          unpacked = os.path.join(dest, "_unpacked")
+          wf_src = os.path.join(unpacked, "pages_build.yml")
+          if not os.path.isfile(wf_src):
+              wf_src = os.path.join(unpacked, ".github", "workflows", "build.yml")
+          if not os.path.isfile(wf_src):
+              print("❌ 解密产物中缺少包内 build.yml（pages_build.yml / .github/workflows/build.yml），无法执行构建")
+              sys.exit(1)
+          with open(wf_src, "rb") as f:
+              wf_bytes = f.read()
+          # 删除解密产物中的所有明文 build.yml 副本，避免还原时落进工作区
+          for extra in (os.path.join(unpacked, "pages_build.yml"),
+                        os.path.join(unpacked, ".github", "workflows", "build.yml")):
+              if os.path.isfile(extra):
+                  os.remove(extra)
+
+          # 还原程序包到工作区（不覆盖 .git 与引导器 deploy.yml）
+          root_abs = os.path.abspath(dest)
+          self_wf = os.path.abspath(os.path.join(dest, ".github", "workflows", "deploy.yml"))
+          for dp, dns, fns in os.walk(unpacked):
+              for d in list(dns):
+                  if os.path.islink(os.path.join(dp, d)):
+                      dns.remove(d)
+              for fn in fns:
+                  full = os.path.join(dp, fn)
+                  if os.path.islink(full):
+                      continue
+                  target = os.path.abspath(os.path.join(dest, os.path.relpath(full, unpacked)))
+                  if not target.startswith(root_abs + os.sep) or target == self_wf:
+                      continue
+                  os.makedirs(os.path.dirname(target), exist_ok=True)
+                  shutil.copyfile(full, target)
+          shutil.rmtree(unpacked, ignore_errors=True)
+
+          # 从包内 deps/wheels 离线安装 PyYAML
+          p = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-index",
+                              "--find-links=deps/wheels", "pyyaml"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          if p.returncode != 0:
+              print("❌ 离线安装 PyYAML 失败，无法加载包内 build.yml")
+              sys.exit(1)
+          import yaml
+
+          # 引导器仅透传通用上下文，不列举任何站点变量；具体变量映射全部来自包内 build.yml
+          def load_ctx(name):
+              try:
+                  v = json.loads(os.environ.get(name) or "{}")
+                  return v if isinstance(v, dict) else {}
+              except Exception:
+                  return {}
+
+          CTX = {
+              "vars": load_ctx("PAGES_VARS_JSON"),
+              "secrets": load_ctx("PAGES_SECRETS_JSON"),
+              "github": {
+                  "ref_name": os.environ.get("GITHUB_REF_NAME", ""),
+                  "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                  "sha": os.environ.get("GITHUB_SHA", ""),
+                  "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              },
+              "runner": {"os": os.environ.get("RUNNER_OS", "Linux")},
+          }
+          EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
+          REF = re.compile(r"^(vars|secrets|env|github|runner)\.([A-Za-z0-9_.-]+)$")
+
+
+          def lookup(expr):
+              """解析表达式中的一个引用，支持 A || B 取首个非空。"""
+              for part in expr.split("||"):
+                  m = REF.match(part.strip())
+                  if not m:
+                      continue
+                  src, key = m.group(1), m.group(2)
+                  if src in ("vars", "secrets"):
+                      val = CTX[src].get(key, "")
+                  elif src == "env":
+                      val = os.environ.get(key, "")
+                  else:
+                      val = CTX.get(src, {})
+                      for bit in key.split("."):
+                          if not isinstance(val, dict):
+                              val = ""
+                              break
+                          val = val.get(bit, "")
+                  if val not in ("", None):
+                      return str(val)
+              return ""
+
+
+          def expand(val):
+              if not isinstance(val, str):
+                  return val
+              return EXPR.sub(lambda m: lookup(m.group(1)), val)
+
+
+          doc = yaml.safe_load(wf_bytes.decode("utf-8"))
+          job = (((doc or {}).get("jobs") or {}).get("build") or {})
+          steps = job.get("steps") or []
+          if not steps:
+              print("❌ 包内 build.yml 未定义 jobs.build.steps")
+              sys.exit(1)
+
+          job_env = {str(k): expand(v) for k, v in (job.get("env") or {}).items()}
+          # 子进程不再持有全量上下文 JSON，缩小敏感数据暴露面
+          base_env = {k: v for k, v in os.environ.items()
+                      if k not in ("PAGES_VARS_JSON", "PAGES_SECRETS_JSON")}
+
+          for step in steps:
+              if not isinstance(step, dict) or "run" not in step:
+                  continue  # uses 步骤由引导器固定提供（checkout / Python / 缓存 / Pages）
+              name = step.get("name") or "未命名步骤"
+              print("▶ [包内 build.yml] %s" % name, flush=True)
+              step_env = {str(k): expand(v) for k, v in (step.get("env") or {}).items()}
+              env = dict(base_env)
+              env.update(job_env)
+              env.update(step_env)
+              r = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=dest, env=env)
+              if r.returncode != 0:
+                  print("❌ 包内 build.yml 步骤失败: %s" % name, flush=True)
+                  sys.exit(r.returncode)
+          PY
 
       - name: 配置 GitHub Pages
         uses: actions/configure-pages@v5
@@ -169,13 +466,6 @@ jobs:
         with:
           path: site
 
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
       - name: 部署到 GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
